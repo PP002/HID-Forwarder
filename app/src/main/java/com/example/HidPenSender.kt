@@ -181,7 +181,16 @@ class HidPenSender(
     @SuppressLint("MissingPermission")
     private fun dispatchToBluetooth(report: ByteArray, isTransition: Boolean) {
         lastReport = report
-        if (!penEnabled) return
+        if (!penEnabled) {
+            if (report[0] != 0.toByte()) {
+                val now = System.currentTimeMillis()
+                if (now - lastSkipLogMs > 2500L) {
+                    lastSkipLogMs = now
+                    log("[Wacom Diag] Pen report dropped: current HID profile disables pen (switch to Combo or Wacom Pen)", LogLevel.WARN)
+                }
+            }
+            return
+        }
 
         val hid = hidDevice
         val host = hostDevice

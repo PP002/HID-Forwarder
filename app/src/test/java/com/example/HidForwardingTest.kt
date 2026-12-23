@@ -100,6 +100,7 @@ class HidForwardingTest {
             org.junit.Assert.assertTrue("mouseBtnStart blank for $lang", s.mouseBtnStart.isNotBlank())
             org.junit.Assert.assertTrue("hidProfileMouse blank for $lang", s.hidProfileMouse.isNotBlank())
             org.junit.Assert.assertTrue("connectByTargetHint blank for $lang", s.connectByTargetHint.isNotBlank())
+            org.junit.Assert.assertTrue("pressureInverted blank for $lang", s.pressureInverted.isNotBlank())
 
             for (key in LogKey.values()) {
                 val formatted = LogLocalizer.format(lang, key, "arg0", 1, true, "arg3")
@@ -192,21 +193,112 @@ class HidForwardingTest {
     }
 
     @Test
+    fun wacomTapZeroPressureAndOutOfRangeWork() {
+        val ctl471 = WacomProtocol.resolveModel(0x056A, 0x0300)!!
+
+        // 1) Quick/light tap: tipSwitch=true (0x21) with rawPressure=0 must still yield hidPressure >= 1
+        val lightTap = byteArrayOf(
+            0x02,
+            0x21,
+            0x10, 0x00,
+            0x20, 0x00,
+            0x00, 0x00
+        )
+        val lightSample = WacomProtocol.parseReport02(
+            lightTap,
+            lightTap.size,
+            ctl471,
+            WacomOrientation.LANDSCAPE_0,
+            WacomPressureCurve.GAMMA_1_2
+        )!!
+        org.junit.Assert.assertTrue(lightSample.inRange)
+        org.junit.Assert.assertTrue(lightSample.tipSwitch)
+        org.junit.Assert.assertTrue(lightSample.hidPressure >= 1)
+
+        // 2) Out-of-range idle packet (status=0x80, X=0, Y=0, P=0) must set inRange=false
+        val outOfRange = byteArrayOf(0x02, 0x80.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+        val outSample = WacomProtocol.parseReport02(
+            outOfRange,
+            outOfRange.size,
+            ctl471,
+            WacomOrientation.LANDSCAPE_0,
+            WacomPressureCurve.GAMMA_1_2
+        )!!
+        org.junit.Assert.assertFalse(outSample.inRange)
+        org.junit.Assert.assertFalse(outSample.tipSwitch)
+        assertEquals(0, outSample.hidPressure)
+
+        // 3) Wacom CTL-4100 Report ID 0x10 (27-byte 24-bit coords + 16-bit pressure)
+        val ctl4100 = WacomProtocol.resolveModel(0x056A, 0x0374)!!
+        val pkt4100 = ByteArray(27).apply {
+            this[0] = 0x10
+            this[1] = 0x21 // InRange + TipSwitch
+            this[2] = (7600 and 0xFF).toByte()
+            this[3] = ((7600 shr 8) and 0xFF).toByte()
+            this[4] = 0
+            this[5] = (4750 and 0xFF).toByte()
+            this[6] = ((4750 shr 8) and 0xFF).toByte()
+            this[7] = 0
+            this[8] = (2048 and 0xFF).toByte()
+            this[9] = ((2048 shr 8) and 0xFF).toByte()
+        }
+        val sample4100 = WacomProtocol.parseReport10(
+            pkt4100,
+            pkt4100.size,
+            ctl4100,
+            WacomOrientation.LANDSCAPE_0,
+            WacomPressureCurve.LINEAR_1_0
+        )!!
+        org.junit.Assert.assertTrue(sample4100.inRange)
+        org.junit.Assert.assertTrue(sample4100.tipSwitch)
+        assertEquals(16384, sample4100.hidX)
+        assertEquals(16384, sample4100.hidY)
+        org.junit.Assert.assertTrue(sample4100.hidPressure > 900)
+
+        // 4) LINEAR_INVERTED flips pressure monotonically (light > heavy)
+        val lightPkt = byteArrayOf(0x02, 0x21, 0x00, 0x10, 0x00, 0x10, 0x64, 0x00) // rawP = 100
+        val heavyPkt = byteArrayOf(0x02, 0x21, 0x00, 0x10, 0x00, 0x10, 0x84.toByte(), 0x03) // rawP = 900
+        val invLight = WacomProtocol.parseReport02(
+            lightPkt, lightPkt.size, ctl471, WacomOrientation.LANDSCAPE_0, WacomPressureCurve.LINEAR_INVERTED
+        )!!
+        val invHeavy = WacomProtocol.parseReport02(
+            heavyPkt, heavyPkt.size, ctl471, WacomOrientation.LANDSCAPE_0, WacomPressureCurve.LINEAR_INVERTED
+        )!!
+        org.junit.Assert.assertTrue(invLight.hidPressure > invHeavy.hidPressure)
+        val normLight = WacomProtocol.parseReport02(
+            lightPkt, lightPkt.size, ctl471, WacomOrientation.LANDSCAPE_0, WacomPressureCurve.LINEAR_1_0
+        )!!
+        val normHeavy = WacomProtocol.parseReport02(
+            heavyPkt, heavyPkt.size, ctl471, WacomOrientation.LANDSCAPE_0, WacomPressureCurve.LINEAR_1_0
+        )!!
+        org.junit.Assert.assertTrue(normHeavy.hidPressure > normLight.hidPressure)
+    }
+
+    @Test
     fun wacomAndComboDescriptorsAreValid() {
         val pen = RelayManager.WACOM_PEN_REPORT_DESCRIPTOR
         val mouse = RelayManager.MOUSE_REPORT_DESCRIPTOR
         val mouseNoId = RelayManager.MOUSE_REPORT_DESCRIPTOR_NO_ID
         val combo = RelayManager.COMBO_REPORT_DESCRIPTOR
-        assertEquals(94, pen.size)
+        assertEquals(99, pen.size)
         assertEquals(0x05.toByte(), pen[0]) // Usage Page (Digitizers)
         assertEquals(0x0D.toByte(), pen[1])
+        assertEquals(0x09.toByte(), pen[2]) // Usage (Digitizer - external tablet)
+        assertEquals(0x01.toByte(), pen[3])
         assertEquals(0x85.toByte(), pen[6]) // Report ID (2)
         assertEquals(0x02.toByte(), pen[7])
+        // Ensure Eraser (09 45) is NOT present alongside TipSwitch (09 42), so Linux/Android hid-input
+        // does not map both to BTN_TOUCH and clear TipSwitch=1 back to 0 in the same report.
+        val penHex = pen.joinToString("") { "%02X".format(it) }
+        org.junit.Assert.assertTrue(penHex.contains("0942"))
+        org.junit.Assert.assertTrue(penHex.contains("0932"))
+        org.junit.Assert.assertTrue(penHex.contains("46FF07"))
+        org.junit.Assert.assertFalse(penHex.contains("0945"))
         assertEquals(64, mouse.size)
         assertEquals(0x85.toByte(), mouse[6]) // Report ID (3)
         assertEquals(0x03.toByte(), mouse[7])
         assertEquals(62, mouseNoId.size)
-        assertEquals(65 + 94 + 64, combo.size)
+        assertEquals(65 + 99 + 64, combo.size)
     }
 
     @Test

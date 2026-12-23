@@ -88,21 +88,28 @@ class RelayManager(private val context: Context) {
             "750815002565" + "050719002965" + "8100C0"
         ).chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
-        // 7-byte HID Digitizer Pen Report Descriptor with Report ID = 2 (94 bytes)
+        // 7-byte HID Digitizer Tablet Report Descriptor with Report ID = 2 (99 bytes)
         // Payload: [flags(1), xLo, xHi, yLo, yHi, pLo, pHi]
-        // Flags: bit0=TipSwitch, bit1=BarrelSwitch, bit2=SecondaryBarrelSwitch, bit3=Eraser, bit4=Invert, bit5=InRange
+        // Flags: bit0=TipSwitch, bit1=BarrelSwitch, bit2=SecondaryBarrelSwitch, bit3..4=pad, bit5=InRange, bit6..7=pad
+        // Uses Usage (Digitizer) = 0x01 instead of Usage (Pen) = 0x02 so macOS IOHIDEventService does not
+        // set kIOHIDDisplayIntegratedKey = true (CTL-471 is an external tablet, not an integrated touchscreen).
+        // Omit Eraser (0x45) and Invert (0x3C) so Linux/Android/Kindle hid-input does not map both
+        // TipSwitch (0x42) and Eraser (0x45) to BTN_TOUCH and clear BTN_TOUCH back to 0 in the same report.
+        // Match Tip Pressure Physical Maximum (2047) to Logical Maximum (2047) for strict macOS/iPadOS parsers.
         val WACOM_PEN_REPORT_DESCRIPTOR: ByteArray = (
-            "050D0902A101" +
+            "050D0901A101" +
             "85020920A100" +
-            "09420944095A0945093C0932" +
-            "15002501750195068102" +
+            "09420944095A" +
+            "15002501750195038102" +
+            "95028103" +
+            "093295018102" +
             "95028103" +
             "05010930150026FF7F" +
             "350046F005550E6511" +
             "751095018102" +
             "093146B6038102" +
             "050D0930150026FF07" +
-            "3500450055006500" +
+            "350046FF0755006500" +
             "751095018102" +
             "C0C0"
         ).chunked(2).map { it.toInt(16).toByte() }.toByteArray()
@@ -134,7 +141,7 @@ class RelayManager(private val context: Context) {
             "C0C0"
         ).chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
-        // Combined Keyboard (ID 1) + Wacom Pen (ID 2) + Mouse (ID 3) HID Descriptor (223 bytes)
+        // Combined Keyboard (ID 1) + Wacom Pen (ID 2) + Mouse (ID 3) HID Descriptor (228 bytes)
         val COMBO_REPORT_DESCRIPTOR: ByteArray =
             REPORT_DESCRIPTOR + WACOM_PEN_REPORT_DESCRIPTOR + MOUSE_REPORT_DESCRIPTOR
     }
@@ -169,6 +176,10 @@ class RelayManager(private val context: Context) {
     @Volatile private var isRunning = true
     @Volatile private var isDestroyed = false
     @Volatile private var isIntentionalUnregister = false
+    @Volatile private var isRegisterInFlight = false
+    @Volatile private var pendingReRegister = false
+    @Volatile private var pendingReRegisterUseReportId: Boolean? = null
+    @Volatile private var pendingReRegisterToken = 0L
     @Volatile private var sdpRetryCount = 0
     @Volatile private var lastConnectedAtMs = 0L
     @Volatile private var lastRegisterAttemptMs = 0L
@@ -335,6 +346,38 @@ class RelayManager(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
+    private fun scheduleReRegister(hid: BluetoothHidDevice, useReportId: Boolean) {
+        sdpRetryCount = 0
+        val token = ++pendingReRegisterToken
+        pendingReRegisterUseReportId = useReportId
+
+        if (!_isHidRegistered.value && !isRegisterInFlight) {
+            pendingReRegister = false
+            isIntentionalUnregister = false
+            registerHidApp(hid, useReportId = useReportId)
+            return
+        }
+
+        pendingReRegister = true
+        isIntentionalUnregister = true
+        try {
+            hid.unregisterApp()
+        } catch (_: Exception) {}
+
+        // Safety fallback in case Android never delivers onAppStatusChanged(registered = false)
+        scope.launch {
+            delay(1200L)
+            if (!isDestroyed && pendingReRegister && pendingReRegisterToken == token && hidDevice === hid) {
+                pendingReRegister = false
+                isIntentionalUnregister = false
+                val targetUseId = pendingReRegisterUseReportId ?: activeUseReportId()
+                pendingReRegisterUseReportId = null
+                registerHidApp(hid, useReportId = targetUseId)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
     fun setHidProfileMode(mode: HidProfileMode) {
         if (_hidProfileMode.value == mode) return
         _hidProfileMode.value = mode
@@ -343,13 +386,7 @@ class RelayManager(private val context: Context) {
 
         val hid = hidDevice
         if (hid != null) {
-            isIntentionalUnregister = true
-            try {
-                hid.unregisterApp()
-            } catch (_: Exception) {}
-            isIntentionalUnregister = false
-            sdpRetryCount = 0
-            registerHidApp(hid, useReportId = activeUseReportId())
+            scheduleReRegister(hid, useReportId = activeUseReportId())
             log(LogKey.REPORT_ID_RESYNC_WARN, LogLevel.WARN)
         }
     }
@@ -365,13 +402,7 @@ class RelayManager(private val context: Context) {
 
         val hid = hidDevice
         if (hid != null && prevUseId != nextUseId) {
-            isIntentionalUnregister = true
-            try {
-                hid.unregisterApp()
-            } catch (_: Exception) {}
-            isIntentionalUnregister = false
-            sdpRetryCount = 0
-            registerHidApp(hid, useReportId = nextUseId)
+            scheduleReRegister(hid, useReportId = nextUseId)
             log(LogKey.REPORT_ID_RESYNC_WARN, LogLevel.WARN)
         }
     }
@@ -433,7 +464,10 @@ class RelayManager(private val context: Context) {
                 syncSendersEnabled()
                 isProxyBound = true
                 log(LogKey.HID_PROXY_CONNECTED, LogLevel.INFO)
-                registerHidApp(hid, useReportId = activeUseReportId())
+                val now = System.currentTimeMillis()
+                if (!_isHidRegistered.value && !isRegisterInFlight && !pendingReRegister && now - lastRegisterAttemptMs > 1500L) {
+                    registerHidApp(hid, useReportId = activeUseReportId())
+                }
             }
 
             override fun onServiceDisconnected(profile: Int) {
@@ -476,7 +510,7 @@ class RelayManager(private val context: Context) {
             if (!isProxyConnecting) {
                 initializeHid()
             }
-        } else if (!_isHidRegistered.value) {
+        } else if (!_isHidRegistered.value && !isRegisterInFlight && !pendingReRegister) {
             val now = System.currentTimeMillis()
             if (now - lastRegisterAttemptMs > 600L) {
                 log(LogKey.HID_RECOVER_FOREGROUND, LogLevel.INFO)
@@ -526,6 +560,7 @@ class RelayManager(private val context: Context) {
                 // Registration state strictly follows the system callback
                 _isHidRegistered.value = registered
                 if (registered) {
+                    isRegisterInFlight = false
                     sdpRetryCount = 0
                     log(LogKey.HID_SDP_REGISTERED, LogLevel.SUCCESS)
                     syncForegroundNotification()
@@ -559,16 +594,32 @@ class RelayManager(private val context: Context) {
                         log(LogKey.HID_EXISTING_HOST, LogLevel.SUCCESS, devName, existingHost.address)
                     }
                 } else {
+                    isRegisterInFlight = false
                     log(LogKey.HID_SDP_UNREGISTERED, LogLevel.WARN)
                     syncForegroundNotification()
-                    if (!isDestroyed && !isIntentionalUnregister &&
+                    if (pendingReRegister && !isDestroyed && hidDevice === hid && bluetoothAdapter?.isEnabled == true) {
+                        val token = pendingReRegisterToken
+                        val targetUseId = pendingReRegisterUseReportId ?: activeUseReportId()
+                        scope.launch {
+                            // Give Android's native HID stack a brief settle window after unregister completes
+                            delay(250L)
+                            if (!isDestroyed && pendingReRegister && pendingReRegisterToken == token &&
+                                hidDevice === hid && bluetoothAdapter?.isEnabled == true
+                            ) {
+                                pendingReRegister = false
+                                isIntentionalUnregister = false
+                                pendingReRegisterUseReportId = null
+                                registerHidApp(hid, useReportId = targetUseId)
+                            }
+                        }
+                    } else if (!isDestroyed && !isIntentionalUnregister &&
                         hidDevice === hid && bluetoothAdapter?.isEnabled == true && sdpRetryCount < 5
                     ) {
                         sdpRetryCount++
                         val attempt = sdpRetryCount
                         scope.launch {
                             delay(800L)
-                            if (!isDestroyed && !_isHidRegistered.value &&
+                            if (!isDestroyed && !_isHidRegistered.value && !isRegisterInFlight && !pendingReRegister &&
                                 hidDevice === hid && bluetoothAdapter?.isEnabled == true
                             ) {
                                 log(LogKey.HID_SDP_RETRY, LogLevel.INFO, attempt)
@@ -662,10 +713,10 @@ class RelayManager(private val context: Context) {
                 keySender.protocolMode = protocol
                 mouseSender.protocolMode = protocol
                 val modeName = if (protocol == BluetoothHidDevice.PROTOCOL_BOOT_MODE) "BOOT (0)" else "REPORT (1)"
-                val activeId = if (_hidProfileMode.value == HidProfileMode.MOUSE) {
-                    mouseSender.resolveActiveReportId()
-                } else {
-                    keySender.resolveActiveReportId()
+                val activeId = when (_hidProfileMode.value) {
+                    HidProfileMode.MOUSE -> mouseSender.resolveActiveReportId()
+                    HidProfileMode.WACOM_PEN -> HidPenSender.PEN_REPORT_ID
+                    else -> keySender.resolveActiveReportId()
                 }
                 log(LogKey.HID_SET_PROTOCOL, LogLevel.INFO, modeName, activeId)
             }
@@ -677,15 +728,25 @@ class RelayManager(private val context: Context) {
 
         // Only register once per proxy binding; status is updated asynchronously in onAppStatusChanged
         try {
-            lastRegisterAttemptMs = System.currentTimeMillis()
+            val attemptTs = System.currentTimeMillis()
+            lastRegisterAttemptMs = attemptTs
+            isRegisterInFlight = true
             val accepted = hid.registerApp(sdp, null, null, Executors.newSingleThreadExecutor(), callback)
             if (accepted) {
                 log(LogKey.HID_REGISTER_SENT, LogLevel.INFO, effectiveUseReportId)
             } else {
-                _isHidRegistered.value = false
-                log(LogKey.HID_REGISTER_REJECTED, LogLevel.WARN)
+                // Some Android stacks return false while still delivering onAppStatusChanged(true) shortly after.
+                scope.launch {
+                    delay(300L)
+                    if (!isDestroyed && lastRegisterAttemptMs == attemptTs && isRegisterInFlight && !_isHidRegistered.value) {
+                        isRegisterInFlight = false
+                        _isHidRegistered.value = false
+                        log(LogKey.HID_REGISTER_REJECTED, LogLevel.WARN)
+                    }
+                }
             }
         } catch (e: Exception) {
+            isRegisterInFlight = false
             log(LogKey.HID_REGISTER_EXCEPTION, LogLevel.ERROR, e.localizedMessage ?: "Unknown error")
         }
     }

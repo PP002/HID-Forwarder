@@ -1869,6 +1869,7 @@ fun WacomTabletCard(
                             val label = when (curve) {
                                 WacomPressureCurve.GAMMA_1_2 -> strings.pressureGamma12
                                 WacomPressureCurve.LINEAR_1_0 -> strings.pressureLinear
+                                WacomPressureCurve.LINEAR_INVERTED -> strings.pressureInverted
                             }
                             FilterChip(
                                 selected = pressureCurve == curve,

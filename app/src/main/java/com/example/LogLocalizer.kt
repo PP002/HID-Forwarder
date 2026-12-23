@@ -248,6 +248,7 @@ object LogLocalizer {
         return when (curveName) {
             WacomPressureCurve.GAMMA_1_2.name -> strings.pressureGamma12
             WacomPressureCurve.LINEAR_1_0.name -> strings.pressureLinear
+            WacomPressureCurve.LINEAR_INVERTED.name -> strings.pressureInverted
             else -> curveName
         }
     }

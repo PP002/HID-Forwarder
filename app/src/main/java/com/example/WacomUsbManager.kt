@@ -261,11 +261,15 @@ class WacomUsbManager(
     }
 
     private fun findPenInterfaceAndEndpoint(device: UsbDevice): Pair<UsbInterface, UsbEndpoint>? {
-        // Prefer HID-class interfaces first (Interface 0 is pen on Wacom pen+touch models)
+        // Pass 0: HID interfaces excluding Boot Keyboards (subclass=1, protocol=1)
+        // Pass 1: any remaining interface with Interrupt-IN endpoint
         for (pass in 0..1) {
             for (i in 0 until device.interfaceCount) {
                 val intf = device.getInterface(i)
-                if (pass == 0 && intf.interfaceClass != UsbConstants.USB_CLASS_HID) continue
+                if (pass == 0) {
+                    if (intf.interfaceClass != UsbConstants.USB_CLASS_HID) continue
+                    if (intf.interfaceSubclass == 1 && intf.interfaceProtocol == 1) continue
+                }
                 for (e in 0 until intf.endpointCount) {
                     val ep = intf.getEndpoint(e)
                     if (ep.direction == UsbConstants.USB_DIR_IN &&
@@ -333,7 +337,12 @@ class WacomUsbManager(
                 1000
             )
         }
-        emitLog(LogKey.WACOM_MODE_UNLOCKED, LogLevel.SUCCESS, spec.modelName, ctrlRes)
+        val unlockLevel = if (ctrlRes >= 0) LogLevel.SUCCESS else LogLevel.WARN
+        emitLog(LogKey.WACOM_MODE_UNLOCKED, unlockLevel, spec.modelName, ctrlRes)
+        log(
+            "[Wacom Diag] if=${intf.id} cls=${intf.interfaceClass}/${intf.interfaceSubclass}/${intf.interfaceProtocol} epMax=${epIn.maxPacketSize} ctrl=$ctrlRes",
+            if (ctrlRes >= 0) LogLevel.INFO else LogLevel.WARN
+        )
 
         // Use exact endpoint wMaxPacketSize so the USB Host finishes every 10-byte CTL-471 packet immediately
         val packetSize = epIn.maxPacketSize.coerceAtLeast(8)
@@ -375,23 +384,39 @@ class WacomUsbManager(
             } catch (_: Throwable) {}
 
             val pktBuf = ByteArray(packetSize)
+            var prevInRange = false
+            var prevTip = false
             var prevBtn1 = false
             var prevBtn2 = false
             var lastUiUpdateMs = 0L
+            var lastEdgeLogMs = 0L
+            var edgeLogCount = 0
+            var loggedPressureWithoutTip = false
             var consecutiveTimeouts = 0
 
             fun handlePacket(n: Int) {
                 if (n < 4) return
                 val reportId = pktBuf[0].toInt() and 0xFF
-                if (reportId == 0x02 && n >= 8) {
-                    val sample = WacomProtocol.parseReport02(
+                val sample = when {
+                    reportId == 0x02 && n >= 8 -> WacomProtocol.parseReport02(
                         data = pktBuf,
                         length = n,
                         spec = spec,
                         orientation = _orientation.value,
                         pressureCurve = _pressureCurve.value
-                    ) ?: return
+                    )
+                    reportId == 0x10 && n >= 8 -> WacomProtocol.parseReport10(
+                        data = pktBuf,
+                        length = n,
+                        spec = spec,
+                        orientation = _orientation.value,
+                        pressureCurve = _pressureCurve.value
+                    )
+                    else -> null
+                }
 
+                if (sample != null) {
+                    val mode = _buttonMode.value
                     val report7 = WacomProtocol.buildPenHidReport(
                         inRange = sample.inRange,
                         tipSwitch = sample.tipSwitch,
@@ -403,27 +428,67 @@ class WacomUsbManager(
                     )
                     penSender.sendPenReport(report7)
 
-                    if (_buttonMode.value == WacomButtonMode.STYLUS_PLUS_SHORTCUTS) {
-                        if (sample.button1 && !prevBtn1) {
-                            scope.launch { keySender.sendStroke(KeySource.USB, 0, 0x28.toByte(), 15L) } // Enter
-                        }
-                        if (sample.button2 && !prevBtn2) {
-                            scope.launch { keySender.sendStroke(KeySource.USB, 0, 0x08.toByte(), 15L) } // E
+                    val now = System.currentTimeMillis()
+                    val buttonOrTipEdge = (sample.tipSwitch != prevTip) ||
+                        (sample.button1 != prevBtn1) ||
+                        (sample.button2 != prevBtn2)
+                    val rangeEdge = sample.inRange != prevInRange
+                    val shouldLogEdge = (buttonOrTipEdge || (rangeEdge && edgeLogCount < 8)) &&
+                        (edgeLogCount < 12 || now - lastEdgeLogMs >= 200L)
+
+                    if (shouldLogEdge) {
+                        lastEdgeLogMs = now
+                        edgeLogCount++
+                        val rawHex = pktBuf.take(n.coerceAtMost(10)).joinToString(" ") { "%02X".format(it) }
+                        val hidHex = report7.joinToString(" ") { "%02X".format(it) }
+                        log(
+                            "[Wacom Diag] raw=[$rawHex] -> range=${if (sample.inRange) 1 else 0} tip=${if (sample.tipSwitch) 1 else 0} b1=${if (sample.button1) 1 else 0} b2=${if (sample.button2) 1 else 0} rawP=${sample.rawPressure} -> hid=[$hidHex]",
+                            if (sample.tipSwitch) LogLevel.SUCCESS else LogLevel.INFO
+                        )
+                    } else if (!loggedPressureWithoutTip && sample.rawPressure > 0 && !sample.tipSwitch) {
+                        loggedPressureWithoutTip = true
+                        val rawHex = pktBuf.take(n.coerceAtMost(10)).joinToString(" ") { "%02X".format(it) }
+                        log(
+                            "[Wacom Diag] rawP=${sample.rawPressure} while tip=0 raw=[$rawHex]",
+                            LogLevel.WARN
+                        )
+                    }
+
+                    if (mode == WacomButtonMode.STYLUS_PLUS_SHORTCUTS) {
+                        if ((sample.button1 && !prevBtn1) || (sample.button2 && !prevBtn2)) {
+                            if (!keySender.keyEnabled) {
+                                log("[Wacom Diag] Shortcut dropped: switch HID profile to Combo to send Enter/E", LogLevel.WARN)
+                            } else {
+                                if (sample.button1 && !prevBtn1) {
+                                    scope.launch { keySender.sendStroke(KeySource.USB, 0, 0x28.toByte(), 15L) } // Enter
+                                }
+                                if (sample.button2 && !prevBtn2) {
+                                    scope.launch { keySender.sendStroke(KeySource.USB, 0, 0x08.toByte(), 15L) } // E
+                                }
+                            }
                         }
                     }
+                    prevInRange = sample.inRange
+                    prevTip = sample.tipSwitch
                     prevBtn1 = sample.button1
                     prevBtn2 = sample.button2
 
-                    val now = System.currentTimeMillis()
                     if (now - lastUiUpdateMs >= 66L || !sample.inRange) {
                         lastUiUpdateMs = now
                         _liveSample.value = sample
                     }
-                } else if (reportId != 0x01) {
+                } else {
                     val isNew = synchronized(seenUnknownReportIds) { seenUnknownReportIds.add(reportId) }
                     if (isNew) {
                         val hex = pktBuf.take(n.coerceAtMost(12)).joinToString(" ") { "%02X".format(it) }
-                        emitLog(LogKey.WACOM_UNHANDLED_REPORT, LogLevel.INFO, "0x%02X".format(reportId), hex)
+                        if (reportId == 0x01) {
+                            log(
+                                "[Wacom Diag] Received Report 0x01 (tablet may still be in mouse mode) len=$n [$hex]",
+                                LogLevel.WARN
+                            )
+                        } else if (reportId != 0xC0) {
+                            emitLog(LogKey.WACOM_UNHANDLED_REPORT, LogLevel.INFO, "0x%02X".format(reportId), hex)
+                        }
                     }
                 }
             }
