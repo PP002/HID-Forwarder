@@ -1,0 +1,41 @@
+@import "tailwindcss";
+
+@theme {
+  --color-oled-black: #000000;
+  --color-oled-surface: #09090B;
+  --color-oled-surface-variant: #141417;
+  --color-oled-border: #27272A;
+  --color-slate-100: #FAFAFA;
+  --color-slate-200: #E4E4E7;
+  --color-slate-400: #A1A1AA;
+  --color-cyan-400: #22D3EE;
+  --color-cyan-500: #06B6D4;
+  --color-emerald-400: #34D399;
+  --color-emerald-500: #10B981;
+  --color-amber-500: #F59E0B;
+  --color-rose-500: #F43F5E;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background-color: #000000;
+  color: #FAFAFA;
+}
+
+/* Subtle OLED scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #000000;
+}
+::-webkit-scrollbar-thumb {
+  background: #27272A;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3F3F46;
+}
